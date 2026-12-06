@@ -36,6 +36,11 @@
 <script>
 const SVC_UUID = '19b10000-e8f2-537e-4f6c-d104768a1214';
 const CHR_UUID = '19b10001-e8f2-537e-4f6c-d104768a1214';
+
+// Стандартные 16-битные UUID для твоего китайского BLE-модуля "HC - 05"
+const HC_SVC_UUID = 0xffe0;
+const HC_CHR_UUID = 0xffe2;
+
 let bleDev = null, bleChar = null, busy = false;
 let x = 0, y = 0, x1 = 0, y1 = 0, cmd = 0, last = 0;
 
@@ -51,13 +56,25 @@ function onDisconnected() {
 async function connectBLE() {
   try {
     bleDev = await navigator.bluetooth.requestDevice({
-      filters: [{ name: 'RC_CAR' }],
-      optionalServices: [SVC_UUID]
+      filters: [
+        { name: 'RC_CAR' },
+        { name: 'HC - 05' },
+        { namePrefix: 'HC' }
+      ],
+      optionalServices: [SVC_UUID, HC_SVC_UUID]
     });
     bleDev.addEventListener('gattserverdisconnected', onDisconnected);
     const srv = await bleDev.gatt.connect();
-    const svc = await srv.getPrimaryService(SVC_UUID);
-    bleChar = await svc.getCharacteristic(CHR_UUID);
+
+    // Выбираем нужный сервис и характеристику в зависимости от того, к чему подключились
+    if (bleDev.name && bleDev.name.startsWith('HC')) {
+      const svc = await srv.getPrimaryService(HC_SVC_UUID);
+      bleChar = await svc.getCharacteristic(HC_CHR_UUID);
+    } else {
+      const svc = await srv.getPrimaryService(SVC_UUID);
+      bleChar = await svc.getCharacteristic(CHR_UUID);
+    }
+
     const c = document.getElementById('con');
     c.innerText = 'CONNECTED';
     c.style.background = '#5f5';
@@ -67,25 +84,24 @@ async function connectBLE() {
 
 async function switchToWiFi() {
   if (bleChar) {
-    try { await bleChar.writeValueWithoutResponse(new TextEncoder().encode("0,0,0,0,99")); } catch (e) {}
+    try { await bleChar.writeValueWithoutResponse(new TextEncoder().encode("0,0,0,0,99\n")); } catch (e) {}
   }
   if (bleDev && bleDev.gatt.connected) bleDev.gatt.disconnect();
   setTimeout(() => { window.location.href = 'http://192.168.4.1'; }, 400);
 }
 
-// Оптимальный период 45 мс — не забивает буфер ArduinoBLE и держит плавный ход
 async function send(force) {
   const now = Date.now();
   if (!bleChar || (!force && (busy || now - last < 45))) return;
   last = now; busy = true;
-  const text = `${x},${y},${x1},${y1},${cmd}`;
+  // Добавили \n в конец для чёткого разделения строк в UART модуля HC - 05
+  const text = `${x},${y},${x1},${y1},${cmd}\n`;
   try {
     await bleChar.writeValueWithoutResponse(new TextEncoder().encode(text));
   } catch (e) {}
   busy = false;
 }
 
-// Отправка тройного нуля при остановке (чтобы ни один пакет стопа не потерялся)
 function sendStop() {
   send(true);
   setTimeout(() => send(true), 50);
@@ -95,7 +111,6 @@ function sendStop() {
 const jL = { id: null, b: document.getElementById('bL'), s: document.getElementById('sL') };
 const jR = { id: null, b: document.getElementById('bR'), s: document.getElementById('sR') };
 
-// Жёсткий захват пальца на каждом стике (setPointerCapture) — полностью исключает залипание!
 jL.b.addEventListener('pointerdown', e => {
   e.preventDefault();
   jL.id = e.pointerId;
@@ -136,7 +151,6 @@ jR.b.addEventListener('pointerup', stopR);
 jR.b.addEventListener('pointercancel', stopR);
 jR.b.addEventListener('lostpointercapture', stopR);
 
-// Кнопки Q-E-R-T-Y с поддержкой скольжения пальца
 let btnPointer = null;
 document.querySelector('.top').addEventListener('pointerdown', e => {
   if (e.target.classList.contains('cmd')) {
@@ -188,7 +202,6 @@ function moveJoy(e, j, num) {
   send(false);
 }
 
-// Клавиатура ПК
 const keys = { KeyW:0, KeyA:0, KeyS:0, KeyD:0, KeyO:0, KeyK:0, KeyL:0, Semicolon:0, ArrowUp:0, ArrowDown:0, ArrowLeft:0, ArrowRight:0 };
 const btnCodes = { KeyQ:1, KeyE:2, KeyR:3, KeyT:4, KeyY:5 };
 
