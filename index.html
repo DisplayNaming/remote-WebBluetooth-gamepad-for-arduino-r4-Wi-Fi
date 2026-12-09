@@ -1,6 +1,7 @@
 <!DOCTYPE html>
 <html>
 <head>
+<meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,user-scalable=no">
 <style>
   * { touch-action: none; user-select: none; -webkit-user-select: none; }
@@ -8,7 +9,7 @@
   .top { position:absolute; top:10px; width:100%; text-align:center; z-index:10; }
   .btn { width:60px; height:48px; background:#222; color:#5f5; border:1px solid #444; font-size:13px; margin:2px; display:inline-block; line-height:48px; text-align:center; cursor:pointer; }
   .btn:active, .btn.act { background:#5f5; color:#111; font-weight:bold; }
-  #con { width:130px; height:38px; line-height:38px; border-color:#5f5; font-weight:bold; margin-bottom:6px; }
+  #con { width:150px; height:38px; line-height:38px; border-color:#5f5; font-weight:bold; margin-bottom:6px; }
   #wfi { width:110px; height:38px; line-height:38px; border-color:#f55; color:#f55; font-weight:bold; margin-bottom:6px; }
   .base { width:160px; height:160px; background:#1a1a1a; border:2px solid #444; position:absolute; top:60%; margin-top:-80px; cursor:crosshair; }
   #bL { left:4%; }
@@ -36,16 +37,19 @@
 <script>
 const SVC_UUID = '19b10000-e8f2-537e-4f6c-d104768a1214';
 const CHR_UUID = '19b10001-e8f2-537e-4f6c-d104768a1214';
-
-// Стандартные 16-битные UUID для твоего китайского BLE-модуля "HC - 05"
 const HC_SVC_UUID = 0xffe0;
-const HC_CHR_UUID = 0xffe2;
+const HC_CHR_UUIDS = [0xffe1, 0xffe2]; // 0xffe1 для JDY-23/HM-10, 0xffe2 для HC-05 BLE
 
-let bleDev = null, bleChar = null, busy = false;
+let bleDev = null, bleChar = null, busy = false, useWithResponse = false;
 let x = 0, y = 0, x1 = 0, y1 = 0, cmd = 0, last = 0;
+let lastSentText = '';
+let pendingForce = false;
 
 function onDisconnected() {
   bleChar = null;
+  busy = false;
+  pendingForce = false;
+  lastSentText = '';
   const c = document.getElementById('con');
   c.innerText = 'CONNECT BLE';
   c.style.background = '#222';
@@ -55,25 +59,31 @@ function onDisconnected() {
 
 async function connectBLE() {
   try {
+    // Показываем все доступные BLE-устройства без фильтрации по имени
     bleDev = await navigator.bluetooth.requestDevice({
-      filters: [
-        { name: 'RC_CAR' },
-        { name: 'HC - 05' },
-        { namePrefix: 'HC' }
-      ],
+      acceptAllDevices: true,
       optionalServices: [SVC_UUID, HC_SVC_UUID]
     });
     bleDev.addEventListener('gattserverdisconnected', onDisconnected);
     const srv = await bleDev.gatt.connect();
 
-    // Выбираем нужный сервис и характеристику в зависимости от того, к чему подключились
-    if (bleDev.name && bleDev.name.startsWith('HC')) {
+    // Пробуем сначала стандартный сервис BLE-модулей (0xFFE0), если нет — кастомный ESP32
+    try {
       const svc = await srv.getPrimaryService(HC_SVC_UUID);
-      bleChar = await svc.getCharacteristic(HC_CHR_UUID);
-    } else {
+      const chars = await svc.getCharacteristics();
+      // Ищем 0xFFE1 или 0xFFE2 с правом записи, либо берём первую записываемую характеристику
+      bleChar = chars.find(ch => HC_CHR_UUIDS.some(u => ch.uuid.includes(u.toString(16))) && (ch.properties.write || ch.properties.writeWithoutResponse))
+             || chars.find(ch => ch.properties.write || ch.properties.writeWithoutResponse);
+    } catch (_) {
       const svc = await srv.getPrimaryService(SVC_UUID);
       bleChar = await svc.getCharacteristic(CHR_UUID);
     }
+
+    if (!bleChar) throw new Error('Не найдена характеристика для записи');
+
+    useWithResponse = Boolean(bleChar.properties && bleChar.properties.write);
+    busy = false;
+    lastSentText = '';
 
     const c = document.getElementById('con');
     c.innerText = 'CONNECTED';
@@ -82,82 +92,91 @@ async function connectBLE() {
   } catch (e) { alert('BLE Err: ' + e); }
 }
 
+async function writePacket(bytes) {
+  if (useWithResponse && bleChar.writeValueWithResponse) {
+    await bleChar.writeValueWithResponse(bytes);
+  } else if (bleChar.writeValueWithoutResponse) {
+    await bleChar.writeValueWithoutResponse(bytes);
+  } else {
+    await bleChar.writeValue(bytes);
+  }
+}
+
 async function switchToWiFi() {
   if (bleChar) {
-    try { await bleChar.writeValueWithoutResponse(new TextEncoder().encode("0,0,0,0,99\n")); } catch (e) {}
+    try { await writePacket(new TextEncoder().encode("0,0,0,0,99\n")); } catch (e) {}
   }
   if (bleDev && bleDev.gatt.connected) bleDev.gatt.disconnect();
   setTimeout(() => { window.location.href = 'http://192.168.4.1'; }, 400);
 }
 
-async function send(force) {
-  const now = Date.now();
-  if (!bleChar || (!force && (busy || now - last < 45))) return;
-  last = now; busy = true;
-  // Добавили \n в конец для чёткого разделения строк в UART модуля HC - 05
+async function send(force = false) {
+  if (!bleChar) return;
   const text = `${x},${y},${x1},${y1},${cmd}\n`;
+
+  if (!force && text === lastSentText) return;
+
+  const now = Date.now();
+  if (busy) {
+    if (force) pendingForce = true;
+    return;
+  }
+  if (!force && now - last < 65) return;
+
+  last = now;
+  busy = true;
+  pendingForce = false;
+  lastSentText = text;
+
   try {
-    await bleChar.writeValueWithoutResponse(new TextEncoder().encode(text));
-  } catch (e) {}
-  busy = false;
+    await writePacket(new TextEncoder().encode(text));
+  } catch (e) {
+    lastSentText = '';
+  } finally {
+    busy = false;
+    if (pendingForce) {
+      pendingForce = false;
+      send(true);
+    }
+  }
 }
 
 function sendStop() {
+  lastSentText = '';
   send(true);
-  setTimeout(() => send(true), 50);
-  setTimeout(() => send(true), 100);
 }
 
+// --- УПРАВЛЕНИЕ ДЖОЙСТИКАМИ ---
 const jL = { id: null, b: document.getElementById('bL'), s: document.getElementById('sL') };
 const jR = { id: null, b: document.getElementById('bR'), s: document.getElementById('sR') };
 
 jL.b.addEventListener('pointerdown', e => {
-  e.preventDefault();
-  jL.id = e.pointerId;
-  jL.b.setPointerCapture(e.pointerId);
-  moveJoy(e, jL, 1);
+  e.preventDefault(); jL.id = e.pointerId; jL.b.setPointerCapture(e.pointerId); moveJoy(e, jL, 1);
 });
-jL.b.addEventListener('pointermove', e => {
-  if (e.pointerId === jL.id) moveJoy(e, jL, 1);
-});
+jL.b.addEventListener('pointermove', e => { if (e.pointerId === jL.id) moveJoy(e, jL, 1); });
 function stopL(e) {
-  if (e.pointerId === jL.id) {
-    jL.id = null; x = 0; y = 0;
-    jL.s.style.transform = 'translate(0px,0px)';
-    sendStop();
-  }
+  if (e.pointerId === jL.id) { jL.id = null; x = 0; y = 0; jL.s.style.transform = 'translate(0px,0px)'; sendStop(); }
 }
 jL.b.addEventListener('pointerup', stopL);
 jL.b.addEventListener('pointercancel', stopL);
 jL.b.addEventListener('lostpointercapture', stopL);
 
 jR.b.addEventListener('pointerdown', e => {
-  e.preventDefault();
-  jR.id = e.pointerId;
-  jR.b.setPointerCapture(e.pointerId);
-  moveJoy(e, jR, 2);
+  e.preventDefault(); jR.id = e.pointerId; jR.b.setPointerCapture(e.pointerId); moveJoy(e, jR, 2);
 });
-jR.b.addEventListener('pointermove', e => {
-  if (e.pointerId === jR.id) moveJoy(e, jR, 2);
-});
+jR.b.addEventListener('pointermove', e => { if (e.pointerId === jR.id) moveJoy(e, jR, 2); });
 function stopR(e) {
-  if (e.pointerId === jR.id) {
-    jR.id = null; x1 = 0; y1 = 0;
-    jR.s.style.transform = 'translate(0px,0px)';
-    sendStop();
-  }
+  if (e.pointerId === jR.id) { jR.id = null; x1 = 0; y1 = 0; jR.s.style.transform = 'translate(0px,0px)'; sendStop(); }
 }
 jR.b.addEventListener('pointerup', stopR);
 jR.b.addEventListener('pointercancel', stopR);
 jR.b.addEventListener('lostpointercapture', stopR);
 
+// --- КНОПКИ ---
 let btnPointer = null;
 document.querySelector('.top').addEventListener('pointerdown', e => {
   if (e.target.classList.contains('cmd')) {
-    btnPointer = e.pointerId;
-    e.target.classList.add('act');
-    cmd = parseInt(e.target.dataset.c);
-    send(true);
+    btnPointer = e.pointerId; e.target.classList.add('act'); cmd = parseInt(e.target.dataset.c); send(true);
   }
 });
 document.addEventListener('pointermove', e => {
@@ -173,8 +192,7 @@ document.addEventListener('pointermove', e => {
 });
 function stopBtn(e) {
   if (e.pointerId === btnPointer) {
-    btnPointer = null;
-    document.querySelectorAll('.cmd').forEach(b => b.classList.remove('act'));
+    btnPointer = null; document.querySelectorAll('.cmd').forEach(b => b.classList.remove('act'));
     if (cmd !== 0) { cmd = 0; sendStop(); }
   }
 }
@@ -202,25 +220,23 @@ function moveJoy(e, j, num) {
   send(false);
 }
 
+// --- КЛАВИАТУРА (WASD + стрелки/OKL; + QERTY) ---
 const keys = { KeyW:0, KeyA:0, KeyS:0, KeyD:0, KeyO:0, KeyK:0, KeyL:0, Semicolon:0, ArrowUp:0, ArrowDown:0, ArrowLeft:0, ArrowRight:0 };
 const btnCodes = { KeyQ:1, KeyE:2, KeyR:3, KeyT:4, KeyY:5 };
 
 function handleKey(e) {
   if (e.repeat) return;
-  const down = (e.type === 'keydown');
-  const code = e.code;
+  const isDown = (e.type === 'keydown');
 
-  if (code in btnCodes) {
-    cmd = down ? btnCodes[code] : 0;
-    document.querySelectorAll('.cmd').forEach(b => {
-      b.classList.toggle('act', down && parseInt(b.dataset.c) === cmd);
-    });
-    down ? send(true) : sendStop();
+  if (e.code in btnCodes) {
+    cmd = isDown ? btnCodes[e.code] : 0;
+    document.querySelectorAll('.cmd').forEach(b => b.classList.toggle('act', parseInt(b.dataset.c) === cmd));
+    isDown ? send(true) : sendStop();
     return;
   }
 
-  if (code in keys) {
-    keys[code] = down ? 1 : 0;
+  if (e.code in keys) {
+    keys[e.code] = isDown ? 1 : 0;
     x = (keys.KeyD - keys.KeyA) * 255;
     y = (keys.KeyW - keys.KeyS) * 255;
     x1 = ((keys.Semicolon || keys.ArrowRight) - (keys.KeyK || keys.ArrowLeft)) * 255;
@@ -228,6 +244,7 @@ function handleKey(e) {
 
     jL.s.style.transform = `translate(${(x / 255) * 60}px, ${(-y / 255) * 60}px)`;
     jR.s.style.transform = `translate(${(x1 / 255) * 60}px, ${(-y1 / 255) * 60}px)`;
+
     (x === 0 && y === 0 && x1 === 0 && y1 === 0) ? sendStop() : send(true);
   }
 }
